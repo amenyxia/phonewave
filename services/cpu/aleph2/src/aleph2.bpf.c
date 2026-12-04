@@ -41,6 +41,18 @@ const volatile u64 slice_ns = 3000000;
 const volatile u64 credit_ns = 3000000;		/* what a sleeper may bring back */
 const volatile u64 preempt_margin_ns = 1000000;
 const volatile u32 margin_256 = 48;		/* frame: the plan ends this far before the deadline */
+const volatile u64 margin_min_ns = 750000;	/* fixed floor for high-Hz without over-clocking 60 Hz */
+
+static __always_inline u64 frame_margin(u64 period)
+{
+	u64 m = (period * margin_256) >> 8;
+	u64 floor = margin_min_ns;
+	u64 cap = period >> 2;
+
+	if (floor > cap)
+		floor = cap;
+	return m > floor ? m : floor;
+}
 /* PACE weights, from the loader: 1024 * P(job outlives)^(1/alpha), by how many
  * of the 8 remembered jobs are longer; [0] is the weight of the window peak */
 const volatile u16 pace_c[16];
@@ -62,7 +74,7 @@ const volatile u32 acap_floor = 160;
 const volatile bool no_prearm;
 const volatile u64 cont_lo_ns = 8000000;	/* run rule: ramp starts */
 const volatile u64 cont_hi_ns = 40000000;	/* run rule: full speed */
-const volatile u32 new_task_util = 400;
+const volatile u32 new_task_util = 200;
 const volatile u64 frame_min_ns = 1500000;
 const volatile u64 period_min_ns = 2000000;
 const volatile u64 period_max_ns = 50000000;
@@ -102,7 +114,13 @@ struct task_ctx {
 	u64 last_fanout;
 	u64 root_finish;
 	u64 root_path;	/* frame start plus longest reported capacity-normalized path */
+	u64 root_cpu;	/* actual on-CPU ns of the longest reported path */
 	u64 path_work;
+	u64 path_cpu;	/* actual on-CPU ns accumulated along this frame's path */
+	u64 gpu_wait;	/* smoothed non-CPU blocking time inside a frame */
+	u64 pair_start;	/* wake before root_start, for 2-wake mid-frame sleep acquisition */
+	u64 pair_period;
+	u64 mid_wake;	/* timestamp of an in-frame continuation wake */
 	u64 burst_work;
 	u64 prev_work;
 	u64 wake_ts;
@@ -122,6 +140,7 @@ struct task_ctx {
 	u64 f_work;		/* ns at full system capacity in this frame */
 	u64 tail_mark;		/* f_work when it was last woken by a member */
 	u64 tail_work;		/* what it still does after its join */
+	u64 head_work;		/* typical work before first fork */
 	s32 f_root;
 	s32 f_waker;		/* the member its path in this frame came through */
 	s32 crit_end;		/* as a root: the member that ended the longest path */
@@ -147,6 +166,10 @@ struct task_ctx {
 	u8 f_live;
 	u8 regular;
 	u8 wake_done;
+	u8 pair_samples;
+	u8 mid_count;
+	u8 mid_forked;
+	u8 skip_streak;
 };
 
 struct {
@@ -190,6 +213,7 @@ struct {
  * the threads each frame waits for get the cores that do the most per clock.
  */
 const volatile s32 crit_cl = -1;
+const volatile u32 crit_min_speed = 0;
 struct a2_crit {
 	u64 work;	/* own work on the longest path, ns at full capacity */
 	u32 tgid;
@@ -422,8 +446,17 @@ static __always_inline u64 pace_speed(struct task_ctx *t, u64 now, u64 ahead)
 		if (peak <= w) {
 			if (!short_peak)
 				return 4 * A2_ONE;	/* longer than anything seen */
-			/* past every recent path: expect a quarter more */
-			need = (w >> 2) * A2_ONE / (u64)left;
+			/*
+			 * Past every recent path (confirmed spike): consult the
+			 * 128-256 frame historical peak so spikes sprint on time
+			 * without taxing normal frames (w <= px[7]).
+			 */
+			u32 hpeak = t->pk_cur > t->pk_prev ? t->pk_cur : t->pk_prev;
+
+			if (hpeak > w)
+				need = (hpeak - w) * A2_ONE / (u64)left;
+			else
+				need = (w >> 1) * A2_ONE / (u64)left;
 		} else {
 			need = (peak - w) * A2_ONE / (u64)left;
 		}
@@ -483,14 +516,19 @@ static __always_inline u32 frame_speed(struct task_ctx *t, u64 now)
 	 * will have done by then, or every step up comes a tick late. */
 	s = pace_speed(t, now, ((u64)t->f_speed * 1000000) >> 10);
 	t->f_speed = s > A2_ONE ? A2_ONE : s;
-	s = frame_ceiling(t);
+	/* Only let a confirmed spike exceed f_cap when close to the deadline. */
+	if (short_peak && t->path_work > t->px[7] && (s64)(t->f_jdl - now) < 3000000)
+		s = frame_cap;
+	else
+		s = frame_ceiling(t);
 	return t->f_speed > s ? s : t->f_speed;
 }
 
 static __always_inline u32 task_speed(struct task_ctx *t, u64 now)
 {
 	u32 u = t->u_fast > t->util_est ? t->u_fast : t->util_est;
-	u32 s = u + (u >> 2);
+	/* +12.5% headroom (opp_for already rounds up to the next OPP). */
+	u32 s = u + (u >> 3);
 	u32 f = frame_speed(t, now);
 
 	/*
@@ -569,6 +607,7 @@ static __always_inline void apply_speed(struct task_ctx *t, s32 cpu, u64 now, bo
  */
 static __noinline void crit_credit(s32 end, s32 tgid, u64 f_start)
 {
+	s32 seen[8] = {};
 	s32 pid = end;
 	u32 i;
 
@@ -576,13 +615,22 @@ static __noinline void crit_credit(s32 end, s32 tgid, u64 f_start)
 		struct task_struct *q;
 		struct task_ctx *c;
 		struct a2_crit *e, z = {};
-		u32 key;
+		u32 key, j;
 		s32 next = 0;
 		u64 work = 0;
-		bool ok = false;
+		bool ok = false, dup = false;
 
 		if (pid <= 0)
 			break;
+		bpf_for(j, 0, 8) {
+			if (seen[j & 7] == pid) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			break;
+		seen[i & 7] = pid;
 		q = bpf_task_from_pid(pid);
 		if (!q)
 			break;
@@ -618,26 +666,46 @@ static __always_inline void root_close_frame(struct task_struct *p, struct task_
 	u64 path = READ_ONCE(t->root_path) - t->root_start;
 	u64 finish = READ_ONCE(t->root_finish);
 
+	/*
+	 * Thin relay root (e.g. vsync producer) woke a member into this frame,
+	 * but no member reported completion before the next beat arrived: the
+	 * frame overran. Do not poison acap/PACE with a zero path.
+	 */
+	if (t->forked && path == 0 && t->path_work < (t->period >> 4)) {
+		stat_inc(A2_STAT_FRAMES_LATE);
+		ceiling_learn(t, A2_ONE);
+		return;
+	}
+
 	if (time_after(t->last_sleep, finish))
 		finish = t->last_sleep;
-	if (finish - t->root_start > t->period - (t->period * margin_256 >> 8))
+	if (finish - t->root_start > t->period - frame_margin(t->period))
 		stat_inc(A2_STAT_FRAMES_LATE);
 	/*
 	 * The ceiling tracks the 98th percentile of the speed this root's frames
-	 * needed: the critical path's work (at full capacity) over the time the
-	 * frame had. Up 16 when a frame needed more than the ceiling, down 16/49
-	 * when it needed less. Waiting on anything but a CPU does not count, so
-	 * a frame held up by the GPU raises nothing. acap_q is in sixteenths.
+	 * needed: the critical path's work (at full capacity) over the CPU time
+	 * the frame actually had (subtracting non-CPU GPU/IO blocking).
 	 */
 	{
-		u64 budget = t->period - (t->period * margin_256 >> 8);
-		/*
-		 * The longer of the path's work and its wall time: a path that
-		 * waits on the GPU in the middle has less time for its CPU part.
-		 * (Work alone measured 87 repeats/min against 38.)
-		 */
+		u64 budget = t->period - frame_margin(t->period);
 		u64 p2 = t->path_work > path ? t->path_work : path;
-		u64 need = budget ? p2 * A2_ONE / budget : A2_ONE;
+		u64 rcpu = READ_ONCE(t->root_cpu);
+		u64 cpu_time = t->path_cpu > rcpu ? t->path_cpu : rcpu;
+		u64 wall = finish > t->root_start ? finish - t->root_start : 0;
+		u64 blocked = wall > cpu_time ? wall - cpu_time : 0;
+		u64 eff_budget;
+		u64 need;
+
+		if (blocked < 1000000 || (!t->mid_count && blocked < 2500000))
+			blocked = 0;
+		if (blocked > (budget * 3) >> 2)
+			blocked = (budget * 3) >> 2;
+		if (blocked > t->gpu_wait)
+			t->gpu_wait += (blocked - t->gpu_wait) >> 1;
+		else
+			t->gpu_wait -= (t->gpu_wait - blocked) >> 2;
+		eff_budget = budget > blocked ? budget - blocked : (budget >> 2);
+		need = eff_budget ? p2 * A2_ONE / eff_budget : A2_ONE;
 
 		ceiling_learn(t, need);
 		if (dbg) {
@@ -666,6 +734,21 @@ static __always_inline void root_close_frame(struct task_struct *p, struct task_
 		pace_record(t, path);
 }
 
+/* Scale acap when the frame period shifts (e.g. VRR 30 <-> 60 <-> 120 Hz). */
+static __always_inline void scale_acap_period(struct task_ctx *t, u64 old_p, u64 new_p)
+{
+	if (!t->acap_q || !old_p || !new_p)
+		return;
+	u64 scaled = ((u64)t->acap_q * old_p) / new_p;
+
+	if (scaled > A2_ONE << 4)
+		scaled = A2_ONE << 4;
+	if (scaled < (u64)acap_floor << 4)
+		scaled = (u64)acap_floor << 4;
+	t->acap_q = (u32)scaled;
+	t->acap = t->acap_q >> 4;
+}
+
 /*
  * The root of a frame wakes for the next one: remember what the last frame
  * came to, then learn the period.
@@ -673,40 +756,163 @@ static __always_inline void root_close_frame(struct task_struct *p, struct task_
 static __always_inline void root_new_frame(struct task_struct *p, struct task_ctx *t, u64 now)
 {
 	u64 since = now - t->root_start;
+	u64 prev_start = t->root_start;
+	bool upshifted = false;
 
 	if (t->root_start && since < 4 * period_max_ns) {
 		u64 sample = since;
 		bool fanout = t->last_fanout >= t->root_start;
+		u64 finish = READ_ONCE(t->root_finish);
 
-		if (t->regular && t->period && t->f_live && t->f_root == p->pid)
-			root_close_frame(p, t);
+		if (time_after(t->last_sleep, finish))
+			finish = t->last_sleep;
 
-		/* Acquire from consecutive intervals. Only a locked clock can
-		 * interpret a near-integer multiple as a skipped beat. */
-		if (t->regular && t->period && sample > t->period + t->period / 2) {
-			u64 beats = (sample + t->period / 2) / t->period;
+		/*
+		 * VRR 60 -> 120 Hz detection: if a mid-frame wake occurred at
+		 * half-period and ALSO forked workers (two full frames inside
+		 * one old period), snap directly to the faster half-period.
+		 */
+		if (t->regular && t->period && t->mid_wake && t->mid_forked) {
+			u64 dt1 = t->mid_wake - t->root_start;
+			u64 dt2 = now - t->mid_wake;
+			s64 diff = (s64)dt2 - (s64)dt1;
+			u64 adiff = diff < 0 ? -diff : diff;
 
-			if (beats <= 4)
-				sample /= beats;
+			if (dt2 >= period_min_ns && dt2 <= period_max_ns && adiff <= dt1 / 4) {
+				u64 old_p = t->period;
+
+				if (t->f_live && t->f_root == p->pid)
+					root_close_frame(p, t);
+				t->period = dt2;
+				t->bad_periods = 0;
+				t->skip_streak = 0;
+				t->probe = 4;
+				t->gpu_wait = 0;
+				scale_acap_period(t, old_p, dt2);
+				pace_reset(t);
+				upshifted = true;
+			}
 		}
-		s64 error = (s64)sample - (s64)t->period;
-		u64 distance = error < 0 ? -error : error;
 
-		if (t->period && distance <= t->period / (fanout ? 5 : 10)) {
-			t->period += error / 8;
-			t->bad_periods = 0;
-			if (t->nr_samples < 1000)
-				t->nr_samples++;
-		} else if (!t->regular || ++t->bad_periods >= (fanout ? 3 : 1)) {
-			t->regular = 0;
-			t->bad_periods = 0;
-			t->period = since;
-			t->nr_samples = 0;
+		if (!upshifted) {
+			if (t->regular && t->period && t->f_live && t->f_root == p->pid)
+				root_close_frame(p, t);
+
+			/*
+			 * Acquire from consecutive intervals. A locked clock treats an
+			 * isolated near-integer multiple as a skipped beat, UNLESS the
+			 * frame finished early (below old period) 4 beats in a row —
+			 * which is a VRR / FPS-cap drop (e.g. 120 -> 60 or 60 -> 30 Hz).
+			 */
+			if (t->regular && t->period && sample > t->period + t->period / 2) {
+				u64 beats = (sample + t->period / 2) / t->period;
+				bool finished_early = finish >= t->root_start &&
+						      (finish - t->root_start) < t->period;
+
+				if (beats <= 4) {
+					if (finished_early && since <= period_max_ns) {
+						if (++t->skip_streak >= 4) {
+							u64 old_p = t->period;
+
+							t->period = since;
+							t->skip_streak = 0;
+							t->bad_periods = 0;
+							scale_acap_period(t, old_p, since);
+							sample = since;
+						} else {
+							sample /= beats;
+						}
+					} else {
+						t->skip_streak = 0;
+						sample /= beats;
+					}
+				} else {
+					t->skip_streak = 0;
+				}
+			} else {
+				t->skip_streak = 0;
+			}
+
+			s64 error = (s64)sample - (s64)t->period;
+			u64 distance = error < 0 ? -error : error;
+
+			if (t->period && distance <= t->period / (fanout ? 5 : 10)) {
+				t->period += error / 8;
+				t->bad_periods = 0;
+				t->pair_samples = 0;
+				if (t->nr_samples < 1000)
+					t->nr_samples++;
+			} else if (t->regular && t->probe && since >= period_min_ns &&
+				   since < t->period - t->period / 5) {
+				/*
+				 * Probing revealed the true faster grid (e.g. locked on a
+				 * 60 Hz harmonic of a 120 Hz game): snap directly without
+				 * dropping f_live back to low clocks.
+				 */
+				u64 old_p = t->period;
+
+				t->period = since;
+				t->bad_periods = 0;
+				t->probe = 4;
+				t->gpu_wait = 0;
+				scale_acap_period(t, old_p, since);
+				pace_reset(t);
+			} else if (!t->regular) {
+				/*
+				 * Check 2-wake pair period: a frame with one mid-frame
+				 * blocking wait (e.g. GPU fence) has alternating gaps
+				 * dt1 + dt2 = constant period.
+				 */
+				u64 pair = t->pair_start ? now - t->pair_start : 0;
+				bool locked_pair = false;
+
+				if (pair >= period_min_ns && pair <= period_max_ns) {
+					s64 perr = (s64)pair - (s64)t->pair_period;
+					u64 pdist = perr < 0 ? -perr : perr;
+
+					if (t->pair_period && pdist <= t->pair_period / 5) {
+						t->pair_period += perr / 4;
+						if (t->pair_samples < 16)
+							t->pair_samples++;
+						/* Lock on the start of the forking half (just after tail). */
+						if (t->pair_samples >= 3 && !fanout &&
+						    t->last_fanout && t->last_fanout >= t->pair_start) {
+							t->period = t->pair_period;
+							t->regular = 1;
+							t->probe = 6;
+							t->bad_periods = 0;
+							t->pair_samples = 0;
+							if (t->f_root != p->pid)
+								pace_reset(t);
+							locked_pair = true;
+						}
+					} else {
+						t->pair_period = pair;
+						t->pair_samples = 1;
+					}
+				} else {
+					t->pair_samples = 0;
+				}
+				if (!locked_pair) {
+					t->bad_periods = 0;
+					t->period = since;
+					t->nr_samples = 0;
+				}
+			} else if (++t->bad_periods >= (fanout ? 3 : 1)) {
+				t->regular = 0;
+				t->bad_periods = 0;
+				t->period = since;
+				t->nr_samples = 0;
+				t->gpu_wait = 0;
+			}
 		}
 	} else {
 		t->nr_samples = 0;
 		t->period = 0;
 		t->regular = 0;
+		t->pair_samples = 0;
+		t->skip_streak = 0;
+		t->gpu_wait = 0;
 		pace_reset(t);
 	}
 	if (!t->regular && t->period >= period_min_ns && t->period <= period_max_ns) {
@@ -729,14 +935,27 @@ static __always_inline void root_new_frame(struct task_struct *p, struct task_ct
 	t->tail_mark = 0;
 	t->moved = 0;
 	t->forked = 0;
+	t->mid_wake = 0;
+	t->mid_count = 0;
+	t->mid_forked = 0;
 
 	t->path_work = 0;
+	t->path_cpu = 0;
 	WRITE_ONCE(t->root_path, now);
+	WRITE_ONCE(t->root_cpu, 0);
 	WRITE_ONCE(t->root_finish, now);
+	t->pair_start = prev_start;
 	t->root_start = now;
 	t->f_start = now;
 	t->f_dl = now + t->period;
-	t->f_jdl = t->f_dl - (t->period * margin_256 >> 8);
+	{
+		u64 m = frame_margin(t->period);
+		u64 gw = t->gpu_wait;
+
+		if (gw > t->period >> 1)
+			gw = t->period >> 1;
+		t->f_jdl = t->f_dl > m + gw ? t->f_dl - m - gw : now;
+	}
 	t->f_speed = 0;
 	if (t->probe) {
 		t->probe--;
@@ -839,15 +1058,74 @@ static __always_inline void task_wake(struct task_struct *p, struct task_ctx *t,
 	 * is no new frame of @p's own (a root woken by its workers goes on).
 	 */
 	if (!from_timer && cur->tgid == p->tgid && cur->pid != p->pid && !in_irq_ctx(cur)) {
+		bool resynced = false;
+
 		w = task_ctx_of(cur);
-		if (w)
+		if (w) {
 			w->last_fanout = now;
+			if (w->mid_wake)
+				w->mid_forked = 1;
+		}
+		/*
+		 * Relay rollover: if @cur belongs to an external frame root
+		 * (e.g. a vsync thread) that already started a newer frame while
+		 * @cur kept running without blocking on it, close @cur's overdue
+		 * frame and re-sync onto the root's current beat before forking.
+		 */
+		if (w && w->f_root > 0 && w->f_root != cur->pid &&
+		    (w->forked || !w->f_live) && !t->forked) {
+			struct task_struct *root = bpf_task_from_pid(w->f_root);
+
+			if (root) {
+				struct task_ctx *rc = task_ctx_of(root);
+
+				if (rc && root->tgid == cur->tgid && rc->f_live &&
+				    READ_ONCE(rc->root_start) > w->f_start) {
+					u64 rstart = READ_ONCE(rc->root_start);
+
+					if (w->f_work) {
+						u64 wpath = w->path_work;
+						u64 wbud = rc->period - frame_margin(rc->period);
+
+						pace_record(w, wpath);
+						if (own_ceiling && w->f_jdl > w->f_start)
+							ceiling_learn(w, wpath * A2_ONE / (w->f_jdl - w->f_start));
+						if (wbud)
+							ceiling_learn(rc, wpath * A2_ONE / wbud);
+						if (crit_cl >= 0)
+							crit_credit(cur->pid, cur->tgid, w->f_start);
+						stat_inc(A2_STAT_FRAMES_LATE);
+					}
+					w->f_start = rstart;
+					w->f_dl = rc->f_dl;
+					w->f_jdl = rc->f_jdl;
+					w->f_cap = rc->f_cap;
+					if (own_ceiling && w->acap_q && w->acap < w->f_cap)
+						w->f_cap = w->acap;
+					w->path_work = w->head_work;
+					w->path_cpu = 0;
+					w->f_work = w->head_work;
+					w->tail_mark = 0;
+					w->moved = 0;
+					w->forked = 0;
+					w->f_speed = 0;
+					w->f_live = 1;
+					resynced = true;
+				}
+				bpf_task_release(root);
+			}
+		}
 		if (w && w->f_live &&
 		    (!t->f_live || !time_before(w->f_start, t->f_start)) &&
 		    time_before(now, w->f_dl + (w->f_dl - w->f_start))) {
 			u64 path = w->path_work;
-			if (w->run_start && now > w->run_start)
-				path += ((now - w->run_start) * cpu_perf_now(bpf_get_smp_processor_id())) >> 10;
+			u64 pcpu = w->path_cpu;
+			if (!resynced && w->run_start && now > w->run_start) {
+				u64 dt = now - w->run_start;
+
+				path += (dt * cpu_perf_now(bpf_get_smp_processor_id())) >> 10;
+				pcpu += dt;
+			}
 			u64 tail = w->tail_work + (w->tail_work >> 1);
 			s64 room = w->f_jdl - now;
 
@@ -856,6 +1134,7 @@ static __always_inline void task_wake(struct task_struct *p, struct task_ctx *t,
 				 * what it does from here is its tail */
 				if (path > t->path_work) {
 					t->path_work = path;
+					t->path_cpu = pcpu;
 					t->f_waker = cur->pid;
 				}
 				if (t->forked)
@@ -864,6 +1143,8 @@ static __always_inline void task_wake(struct task_struct *p, struct task_ctx *t,
 			}
 			if (w->f_root == p->pid)
 				return;
+			if (!w->forked)
+				w->head_work = path;
 			if (t->f_root != w->f_root) {
 				pace_reset(t);
 			} else if (t->f_work) {
@@ -872,6 +1153,7 @@ static __always_inline void task_wake(struct task_struct *p, struct task_ctx *t,
 					ceiling_learn(t, (u64)t->path_work * A2_ONE / (t->f_jdl - t->f_start));
 			}
 			t->path_work = path;
+			t->path_cpu = pcpu;
 			t->f_waker = cur->pid;
 			t->f_work = 0;
 			t->tail_mark = 0;
@@ -899,6 +1181,49 @@ static __always_inline void task_wake(struct task_struct *p, struct task_ctx *t,
 	/* woken by time or from outside; a short nap does not end a frame */
 	if (t->root_start && now - t->root_start < frame_min_ns)
 		return;
+	/*
+	 * Mid-frame blocking wake (e.g. GPU fence wait) vs VRR upshift:
+	 * on a locked root, a single wake arriving before the next grid beat
+	 * continues the current frame instead of breaking the period lock.
+	 * A second short wake within the same old period either snaps to the
+	 * faster half-period (when both halves look like frames: equal spacing
+	 * or fanout after mid_wake, e.g. VRR 30->120 Hz) or passes the full
+	 * elapsed interval to root_new_frame() (e.g. GPU wait inside a probe
+	 * snapping from a 30 Hz harmonic to true 60 Hz).
+	 */
+	if (t->regular && t->period && t->root_start && phase > t->root_start) {
+		u64 early_cut = t->gpu_wait >= 1000000 ?
+				(t->period > 500000 ? t->period - 500000 : t->period >> 1) :
+				(t->period - (t->period >> 3));
+
+		if ((phase - t->root_start) < early_cut) {
+			if (t->mid_count == 0) {
+				t->mid_count = 1;
+				t->mid_wake = phase;
+				return;
+			}
+			if (t->mid_wake && phase > t->mid_wake) {
+				u64 dt1 = t->mid_wake - t->root_start;
+				u64 dt2 = phase - t->mid_wake;
+				s64 diff = (s64)dt2 - (s64)dt1;
+				u64 adiff = diff < 0 ? -diff : diff;
+
+				if (dt2 >= period_min_ns && dt2 <= period_max_ns &&
+				    (t->mid_forked || adiff <= dt1 / 4)) {
+					u64 old_p = t->period;
+
+					t->period = dt2;
+					t->bad_periods = 0;
+					t->skip_streak = 0;
+					t->probe = 4;
+					t->gpu_wait = 0;
+					scale_acap_period(t, old_p, dt2);
+					pace_reset(t);
+					t->root_start = t->mid_wake;
+				}
+			}
+		}
+	}
 	root_new_frame(p, t, phase);
 }
 
@@ -912,11 +1237,12 @@ static __always_inline void task_wake(struct task_struct *p, struct task_ctx *t,
  * only when that cluster has no idle CPU. The fastest cluster is for load
  * that needs more than the frame cluster can give.
  */
-static __always_inline s32 frame_first(struct task_struct *p, struct task_ctx *t)
+static __always_inline s32 frame_first(struct task_struct *p, struct task_ctx *t, u32 speed)
 {
 	u32 key = p->pid;
 
-	if (crit_cl >= 0 && bpf_map_lookup_elem(&crit_set, &key))
+	if (crit_cl >= 0 && bpf_map_lookup_elem(&crit_set, &key) &&
+	    (speed >= crit_min_speed || t->f_cap >= crit_min_speed))
 		return crit_cl;
 	return balanced && t->f_live ? frame_cl : -1;
 }
@@ -1085,7 +1411,11 @@ s32 BPF_STRUCT_OPS(aleph2_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 	task_wake(p, t, now);
 	t->wake_done = 1;
 
-	cpu = pick_idle(p, prev_cpu, placement_speed(t, now), -1, frame_first(p, t));
+	{
+		u32 ps = placement_speed(t, now);
+
+		cpu = pick_idle(p, prev_cpu, ps, -1, frame_first(p, t, ps));
+	}
 	if (cpu >= 0) {
 		struct cpu_ctx *cctx = cpu_ctx_of(cpu);
 
@@ -1172,7 +1502,7 @@ void BPF_STRUCT_OPS(aleph2_enqueue, struct task_struct *p, u64 enq_flags)
 	now = bpf_ktime_get_ns();
 	speed = placement_speed(t, now);
 
-	cpu = pick_idle(p, task_cpu, speed, -1, frame_first(p, t));
+	cpu = pick_idle(p, task_cpu, speed, -1, frame_first(p, t, speed));
 	if (cpu >= 0) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, slice_ns, 0);
 		stat_inc(A2_STAT_DIRECT);
@@ -1232,6 +1562,7 @@ static __always_inline void account(struct task_struct *p, struct task_ctx *t, s
 	if (t->f_live) {
 		t->f_work += work;
 		t->path_work += work;
+		t->path_cpu += dt;
 	}
 	util_update(t, now, perf);
 }
@@ -1318,16 +1649,29 @@ static __always_inline void report_member_completion(struct task_struct *p, stru
 	if (!root)
 		return;
 	r = task_ctx_of(root);
-	if (r && root->tgid == p->tgid && READ_ONCE(r->root_start) == t->f_start) {
-		u64 old = READ_ONCE(r->root_finish);
-		u64 mark = READ_ONCE(r->root_path);
-		u64 path = t->f_start + t->path_work;
+	if (r && root->tgid == p->tgid) {
+		u64 rstart = READ_ONCE(r->root_start);
 
-		if (mark >= t->f_start && mark < path &&
-		    __sync_val_compare_and_swap(&r->root_path, mark, path) == mark)
-			WRITE_ONCE(r->crit_end, p->pid);
-		if (old >= t->f_start && old < now)
-			__sync_val_compare_and_swap(&r->root_finish, old, now);
+		if (rstart == t->f_start) {
+			u64 old = READ_ONCE(r->root_finish);
+			u64 mark = READ_ONCE(r->root_path);
+			u64 path = t->f_start + t->path_work;
+
+			if (mark >= t->f_start && mark < path &&
+			    __sync_val_compare_and_swap(&r->root_path, mark, path) == mark) {
+				WRITE_ONCE(r->crit_end, p->pid);
+				WRITE_ONCE(r->root_cpu, t->path_cpu);
+			}
+			if (old >= t->f_start && old < now)
+				__sync_val_compare_and_swap(&r->root_finish, old, now);
+		} else if (rstart > t->f_start && r->period && t->path_work) {
+			/* Finished the previous frame late after root ticked on. */
+			u64 budget = r->period - frame_margin(r->period);
+			u64 need = budget ? t->path_work * A2_ONE / budget : A2_ONE;
+
+			stat_inc(A2_STAT_FRAMES_LATE);
+			ceiling_learn(r, need);
+		}
 	}
 	bpf_task_release(root);
 }
@@ -1352,7 +1696,7 @@ void BPF_STRUCT_OPS(aleph2_stopping, struct task_struct *p, bool runnable)
 	report_member_completion(p, t, now);
 	t->last_sleep = now;
 	if (t->u_fast > t->util_est)
-		t->util_est = t->u_fast;
+		t->util_est += (t->u_fast - t->util_est + 1) >> 1;
 	else
 		t->util_est -= (t->util_est - t->u_fast) >> 2;
 }

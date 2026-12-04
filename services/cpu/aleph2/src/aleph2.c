@@ -136,6 +136,7 @@ static void thread_comm(__u32 pid, char *comm, size_t len)
 static void crit_update(struct aleph2 *skel, u64 now)
 {
 	static __u32 keys[4096];
+	static __u32 frs[4096];
 	static double rate[4096];
 	int fd = bpf_map__fd(skel->maps.crit_map);
 	int sfd = bpf_map__fd(skel->maps.crit_set);
@@ -148,6 +149,7 @@ static void crit_update(struct aleph2 *skel, u64 now)
 	while (n < 4096 && !bpf_map_get_next_key(fd, prev, &next)) {
 		if (!bpf_map_lookup_elem(fd, &next, &v)) {
 			keys[n] = next;
+			frs[n] = v.frames;
 			rate[n] = dt > 0 ? v.work / 1e9 / dt : 0;
 			n++;
 		}
@@ -169,15 +171,20 @@ static void crit_update(struct aleph2 *skel, u64 now)
 			if (crit_tab_n == CRIT_TAB || rate[i] < 0.01)
 				continue;
 			crit_tab[crit_tab_n].pid = keys[i];
-			crit_tab[crit_tab_n].score = 0;
+			/* Warm-start steady frame threads (>= 10 frames in 500 ms) so
+			 * critical placement engages in ~0.5 s instead of ~4 s. */
+			crit_tab[crit_tab_n].score = frs[i] >= 10 ? rate[i] : rate[i] / 4;
 			crit_tab[crit_tab_n].in = false;
 			crit_tab_n++;
+		} else {
+			crit_tab[j].score += rate[i] / 4;
 		}
-		crit_tab[j].score += rate[i] / 4;
 	}
-	/* highest first */
+	/* highest first, with 25% retention bonus for incumbents to avoid rank thrashing */
 	for (int i = 1; i < crit_tab_n; i++)
-		for (int j = i; j > 0 && crit_tab[j].score > crit_tab[j - 1].score; j--) {
+		for (int j = i; j > 0 &&
+		     crit_tab[j].score * (crit_tab[j].in ? 1.25 : 1.0) >
+		     crit_tab[j - 1].score * (crit_tab[j - 1].in ? 1.25 : 1.0); j--) {
 			__typeof__(crit_tab[0]) t = crit_tab[j];
 
 			crit_tab[j] = crit_tab[j - 1];
@@ -232,7 +239,7 @@ static const char help_fmt[] =
 "  -x SPEED      From SPEED on, place on the fastest cluster first (0; performance 400)\n"
 "  -O            Frame members learn their own ceiling (default)\n"
 "  -3            Turn 3's rules: undo every default above, -x 0 -m 48 -k 128\n"
-"  -f            A frame job starts at its typical need, not slow with a fast end\n"
+"  -f            Start frame jobs at their typical need (default)\n"
 "  -L            Place frame jobs by their typical need, not the plan's start\n"
 "  -c CAP        Most a frame plan asks for, of 1024\n"
 "  -K N          The N threads frames wait for most go to the fastest cluster first\n"
@@ -303,6 +310,27 @@ static int cmp_opp(const void *a, const void *b)
 	return x->freq < y->freq ? -1 : x->freq > y->freq;
 }
 
+static void append_freqs(const char *buf, unsigned long *freqs, int *n, int max)
+{
+	char tmp[4096], *s, *tok;
+
+	snprintf(tmp, sizeof(tmp), "%s", buf);
+	for (s = strtok_r(tmp, " \n", &tok); s && *n < max - 1; s = strtok_r(NULL, " \n", &tok)) {
+		unsigned long f = strtoul(s, NULL, 10);
+		int i;
+
+		if (!f)
+			continue;
+		for (i = 0; i < *n; i++)
+			if (freqs[i] == f) {
+				f = 0;
+				break;
+			}
+		if (f)
+			freqs[(*n)++] = f;
+	}
+}
+
 /* frequencies cpufreq may use, 0 terminated; empty when unknown */
 static void read_freqs(int leader, unsigned long *freqs, int max)
 {
@@ -319,8 +347,11 @@ static void read_freqs(int leader, unsigned long *freqs, int max)
 		for (s = strtok_r(buf, "\n", &tok); s && n < max - 1; s = strtok_r(NULL, "\n", &tok))
 			freqs[n++] = strtoul(s, NULL, 10);
 	} else {
-		for (s = strtok_r(buf, " \n", &tok); s && n < max - 1; s = strtok_r(NULL, " \n", &tok))
-			freqs[n++] = strtoul(s, NULL, 10);
+		append_freqs(buf, freqs, &n, max);
+		if (read_long("/sys/devices/system/cpu/cpufreq/boost") != 0 &&
+		    !read_str(buf, sizeof(buf),
+			      "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_boost_frequencies", leader))
+			append_freqs(buf, freqs, &n, max);
 	}
 	freqs[n] = 0;
 }
@@ -568,6 +599,36 @@ static void fill_tables(struct aleph2 *skel, bool print)
 			if (cluster_max(&clusters[c]) > cluster_max(&clusters[fast]))
 				fast = c;
 		skel->rodata->crit_cl = fast;
+		/*
+		 * Only steer critical threads to crit_cl once their demand
+		 * reaches a speed where crit_cl is energy-competitive with
+		 * frame_cl (within 15% cost/work) or exceeds frame_cl's cap.
+		 * On 6+2 SoCs like SM8750 this avoids a ~32% prime-core energy
+		 * tax on light/medium threads while still promoting heavy ones;
+		 * on phones with small frame clusters it promotes immediately.
+		 */
+		if (skel->rodata->frame_cl >= 0 && fast != skel->rodata->frame_cl) {
+			const struct cluster *fcl = &clusters[skel->rodata->frame_cl];
+			const struct cluster *ccl = &clusters[fast];
+			unsigned long thresh = cluster_max(fcl);
+
+			for (b = 0; b < A2_NR_BUCKETS; b++) {
+				unsigned long sp = b * 16;
+
+				if (sp > cluster_max(fcl)) {
+					thresh = sp;
+					break;
+				}
+				unsigned long fc = fcl->opps[opp_for(fcl, sp)].cost;
+				unsigned long cc = ccl->opps[opp_for(ccl, sp)].cost;
+
+				if (cc * 100 <= fc * 115) {
+					thresh = sp;
+					break;
+				}
+			}
+			skel->rodata->crit_min_speed = thresh;
+		}
 	}
 
 	/*
@@ -606,7 +667,7 @@ static void fill_tables(struct aleph2 *skel, bool print)
 
 	if (!print)
 		return;
-	printf("power ~ speed^%.2f; pace weights:", alpha);
+	printf("power ~ speed^%.2f; crit_min_speed=%u; pace weights:", alpha, skel->rodata->crit_min_speed);
 	for (i = 0; i <= 8; i++)
 		printf(" %u", skel->rodata->pace_c[i]);
 	printf("\n");
@@ -736,7 +797,7 @@ int main(int argc, char **argv)
 	 * (2026-12-02): main cluster about 1.58 GHz, mostly low, prime cores
 	 * for the heavy frame threads. -3 brings back turn 3's rules.
 	 */
-	bool no_move = true, no_prearm = false, no_backlog = true, no_run_frames = true, short_peak = true, no_adapt = false, cap_util = true, own_ceiling = true, learned_place = false, flat = false, turn3 = false, performance = false;
+	bool no_move = true, no_prearm = false, no_backlog = true, no_run_frames = true, short_peak = true, no_adapt = false, cap_util = true, own_ceiling = true, learned_place = false, flat = true, turn3 = false, performance = false;
 	int frame_cap = 0;
 	int margin = 8, keep = 32;
 	__u64 ecode;
@@ -857,13 +918,15 @@ int main(int argc, char **argv)
 	if (crossover < 0)
 		crossover = performance ? 400 : 0;
 	if (turn3) {
-		no_move = no_backlog = no_run_frames = short_peak = cap_util = own_ceiling = false;
+		no_move = no_backlog = no_run_frames = short_peak = cap_util = own_ceiling = flat = false;
 		crossover = 0;
 		margin = 48;
 		keep = 128;
 	}
 	discover();
 restart:
+	crit_tab_n = 0;
+	crit_last = 0;
 	skel = SCX_OPS_OPEN(aleph2_ops, aleph2);
 	fill_tables(skel, print);
 	if (print) {
